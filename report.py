@@ -116,6 +116,76 @@ def parse_nuclei(json_file):
     return results
 
 
+def save_progress_snapshot(hosts, nuclei_results, output_file, target):
+    history_dir = os.path.join(
+        os.path.dirname(__file__),
+        "scans",
+        "progress_history"
+    )
+    os.makedirs(history_dir, exist_ok=True)
+
+    report_name = os.path.basename(output_file)
+    snapshot_name = os.path.splitext(report_name)[0] + ".json"
+    snapshot_path = os.path.join(history_dir, snapshot_name)
+
+    risk_scores = [
+        calculate_host_risk(host, nuclei_results)["score"]
+        for host in hosts
+    ]
+
+    findings = {}
+    for item in nuclei_results:
+        finding_key = str(item.get("template", "N/A")) + "|" + str(
+            item.get("matched", "N/A")
+        )
+        findings[finding_key] = {
+            "name": item.get("name", "Unknown"),
+            "severity": item.get("severity", "unknown"),
+            "template": item.get("template", "N/A"),
+            "matched": item.get("matched", "N/A")
+        }
+
+    open_ports = []
+    for host in hosts:
+        for port in host.get("ports", []):
+            open_ports.append(
+                str(host.get("address", "Unknown")) + ":" +
+                str(port.get("port", "")) + "/" +
+                str(port.get("protocol", ""))
+            )
+
+    current_snapshot = {
+        "report": report_name,
+        "target": target,
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "risk_score": max(risk_scores, default=0),
+        "open_ports": sorted(open_ports),
+        "findings": findings
+    }
+
+    with open(snapshot_path, "w", encoding="utf-8") as file:
+        json.dump(current_snapshot, file, indent=4)
+
+    history = []
+    for filename in os.listdir(history_dir):
+        if not filename.endswith(".json") or filename == snapshot_name:
+            continue
+
+        old_path = os.path.join(history_dir, filename)
+        try:
+            with open(old_path, "r", encoding="utf-8") as file:
+                history.append(json.load(file))
+        except (json.JSONDecodeError, OSError):
+            continue
+
+    history.sort(
+        key=lambda item: item.get("generated", ""),
+        reverse=True
+    )
+
+    return current_snapshot, history
+
+
 host_rows = ""
 port_rows = ""
 
@@ -193,7 +263,7 @@ def recommend_remediation(port):
         return "Verify that this service is required. Restrict access with firewall rules and keep it updated."
 
 
-def create_report(hosts, output_file, target, nuclei_results, network_changes=None):
+def create_report(hosts, output_file, target, nuclei_results, network_changes=None, current_snapshot=None, previous_snapshots=None):
 
     host_rows = ""
     port_rows = ""
@@ -317,6 +387,125 @@ def create_report(hosts, output_file, target, nuclei_results, network_changes=No
     else:
         overall_risk_level = "No Risk Score"
 
+    progress_history = previous_snapshots or []
+    progress_current = current_snapshot or {}
+
+    progress_options = "".join(
+        f'<option value="{index}">'
+        f'{safe(item.get("report", "Previous report"))} '
+        f'— {safe(item.get("generated", ""))}</option>'
+        for index, item in enumerate(progress_history)
+    )
+
+    progress_payload = json.dumps({
+        "current": progress_current,
+        "history": progress_history
+    }).replace("<", "\\\\u003c")
+
+    progress_script = r"""
+    <script>
+    (function () {
+        const dataElement = document.getElementById("progress-data");
+        const selector = document.getElementById("baseline-select");
+        const tableBody = document.getElementById("progress-table-body");
+        const riskSummary = document.getElementById("risk-comparison");
+
+        if (!dataElement || !selector || !tableBody) return;
+
+        const data = JSON.parse(dataElement.textContent);
+        const current = data.current || {};
+        const history = data.history || [];
+
+        function addCell(row, value) {
+            const cell = document.createElement("td");
+            cell.textContent = value || "N/A";
+            row.appendChild(cell);
+        }
+
+        function renderComparison() {
+            tableBody.replaceChildren();
+
+            const baseline = history[Number(selector.value)];
+            const oldFindings = (baseline && baseline.findings) || {};
+            const newFindings = current.findings || {};
+            const allKeys = new Set([
+                ...Object.keys(oldFindings),
+                ...Object.keys(newFindings)
+            ]);
+
+            if (!baseline) {
+                riskSummary.textContent =
+                    "No previous snapshot available. Run another scan to establish a baseline.";
+            } else {
+                const oldRisk = Number(baseline.risk_score || 0);
+                const newRisk = Number(current.risk_score || 0);
+                const difference = newRisk - oldRisk;
+                const changeText = difference > 0
+                    ? " (increased by " + difference + ")"
+                    : difference < 0
+                    ? " (decreased by " + Math.abs(difference) + ")"
+                    : " (no change)";
+                riskSummary.textContent =
+                    "Risk score: " + oldRisk + " → " + newRisk + changeText;
+            }
+
+            if (allKeys.size === 0) {
+                const row = document.createElement("tr");
+                const cell = document.createElement("td");
+                cell.colSpan = 5;
+                cell.textContent = baseline
+                    ? "No findings in this comparison."
+                    : "No findings recorded yet.";
+                row.appendChild(cell);
+                tableBody.appendChild(row);
+                return;
+            }
+
+            for (const key of allKeys) {
+                const oldItem = oldFindings[key];
+                const newItem = newFindings[key];
+                const item = newItem || oldItem;
+
+                let status;
+                let badgeClass;
+
+                if (!baseline) {
+                    status = "Baseline Needed";
+                    badgeClass = "";
+                } else if (oldItem && !newItem) {
+                    status = "Resolved";
+                    badgeClass = "progress-resolved";
+                } else if (oldItem && newItem) {
+                    status = "Pending";
+                    badgeClass = "progress-pending";
+                } else {
+                    status = "Newly Detected";
+                    badgeClass = "progress-new";
+                }
+
+                const row = document.createElement("tr");
+                addCell(row, item.name);
+                addCell(row, (item.severity || "unknown").toUpperCase());
+                addCell(row, item.matched);
+                addCell(row, item.template);
+
+                const statusCell = document.createElement("td");
+                const badge = document.createElement("span");
+                badge.className = "progress-badge " + badgeClass;
+                badge.textContent = status;
+                statusCell.appendChild(badge);
+                row.appendChild(statusCell);
+
+                tableBody.appendChild(row);
+            }
+        }
+
+        selector.addEventListener("change", renderComparison);
+        renderComparison();
+    })();
+    </script>
+    """
+
     page = f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -368,6 +557,26 @@ def create_report(hosts, output_file, target, nuclei_results, network_changes=No
             .note {{
                 color: #555;
                 font-size: 14px;
+            }}
+
+            .progress-badge {{
+                display: inline-block;
+                padding: 6px 10px;
+                border-radius: 6px;
+                font-weight: bold;
+                white-space: nowrap;
+            }}
+            .progress-resolved {{
+                background: #dcfce7;
+                color: #166534;
+            }}
+            .progress-pending {{
+                background: #fee2e2;
+                color: #991b1b;
+            }}
+            .progress-new {{
+                background: #ffedd5;
+                color: #9a3412;
             }}
         </style>
     </head>
@@ -471,15 +680,25 @@ def create_report(hosts, output_file, target, nuclei_results, network_changes=No
                 Automated observations should be manually verified
                 before being treated as vulnerabilities.
             </p>
+            <label for="baseline-select"><b>Compare with previous report:</b></label>
+            <select id="baseline-select">
+                {progress_options}
+            </select>
+            <p id="risk-comparison" class="note"></p>
             <table>
-                <tr>
-                    <th>Finding</th>
-                    <th>Severity</th>
-                    <th>Matched URL</th>
-                    <th>Template ID</th>
-                </tr>
-                {nuclei_rows}
+                <thead>
+                    <tr>
+                        <th>Finding</th>
+                        <th>Severity</th>
+                        <th>Matched URL</th>
+                        <th>Template ID</th>
+                        <th>Progress</th>
+                    </tr>
+                </thead>
+                <tbody id="progress-table-body"></tbody>
             </table>
+            <script type="application/json" id="progress-data">{progress_payload}</script>
+            {progress_script}
         </div>
 
         <div class="card">
@@ -610,12 +829,21 @@ def main():
         network_changes = detect_network_changes(hosts)
         nuclei_results = parse_nuclei(nuclei_file)
 
+        current_snapshot, previous_snapshots = save_progress_snapshot(
+            hosts,
+            nuclei_results,
+            output_file,
+            target
+        )
+
         create_report(
             hosts,
             output_file,
             target,
             nuclei_results,
-            network_changes
+            network_changes,
+            current_snapshot,
+            previous_snapshots
         )
 
         print("[+] HTML report generated:", output_file)
