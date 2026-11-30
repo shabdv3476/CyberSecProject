@@ -77,6 +77,7 @@ def parse_scan(xml_file):
 
 def parse_nuclei(json_file):
     results = []
+    seen_findings = set()
 
     if not os.path.exists(json_file):
         return results
@@ -92,12 +93,22 @@ def parse_nuclei(json_file):
                 item = json.loads(line)
                 info = item.get("info", {})
 
-                results.append({
+                finding = {
                     "name": info.get("name", "Unknown"),
                     "severity": info.get("severity", "unknown"),
                     "matched": item.get("matched-at", "N/A"),
                     "template": item.get("template-id", "N/A")
-                })
+                }
+
+                finding_key = (
+                    finding["template"],
+                    finding["matched"],
+                    finding["name"]
+                )
+
+                if finding_key not in seen_findings:
+                    seen_findings.add(finding_key)
+                    results.append(finding)
 
             except json.JSONDecodeError:
                 continue
@@ -107,7 +118,82 @@ def parse_nuclei(json_file):
 
 host_rows = ""
 port_rows = ""
-def create_report(hosts, output_file, target, nuclei_results):
+
+def calculate_host_risk(host, nuclei_results):
+    severity_points = {
+        "critical": 40,
+        "high": 30,
+        "medium": 20,
+        "low": 10,
+        "info": 2
+    }
+
+    score = 0
+    reasons = []
+
+    if host["ports"]:
+        score += 10
+        reasons.append("Open ports detected")
+
+    sensitive_services = {
+        "telnet", "ftp", "rsh", "rlogin",
+        "vnc", "smb", "redis", "mongodb"
+    }
+
+    for port in host["ports"]:
+        service = str(port.get("service", "")).lower()
+        if service in sensitive_services:
+            score += 10
+            reasons.append("Potentially sensitive service: " + service)
+
+    for item in nuclei_results:
+        severity = str(item.get("severity", "unknown")).lower()
+        points = severity_points.get(severity, 0)
+        score += points
+
+        if points:
+            reasons.append("Nuclei " + severity + " finding")
+
+    score = min(score, 100)
+
+    if score >= 80:
+        level = "Critical"
+    elif score >= 60:
+        level = "High"
+    elif score >= 35:
+        level = "Medium"
+    elif score > 0:
+        level = "Low"
+    else:
+        level = "No Risk Score"
+
+    return {"score": score, "level": level, "reasons": reasons}
+
+
+def recommend_remediation(port):
+    service = str(port.get("service", "")).lower()
+    product = str(port.get("product", "")).lower()
+    service_text = service + " " + product
+
+    if "telnet" in service_text:
+        return "Replace Telnet with SSH. Disable Telnet and restrict remote access."
+    elif "ftp" in service_text:
+        return "Prefer SFTP or FTPS. Disable anonymous access and restrict permitted users."
+    elif "smb" in service_text or "microsoft-ds" in service_text:
+        return "Restrict SMB to trusted networks. Disable SMBv1 and apply security updates."
+    elif "redis" in service_text:
+        return "Bind Redis to trusted interfaces, enable authentication, and block public access."
+    elif "mysql" in service_text or "postgres" in service_text:
+        return "Restrict database access to approved hosts. Enable strong authentication and updates."
+    elif "http" in service_text:
+        return "Use HTTPS where applicable. Review exposed routes and keep the web server updated."
+    elif "ssh" in service_text:
+        return "Use key-based authentication, disable root login, and restrict access to trusted IPs."
+    else:
+        return "Verify that this service is required. Restrict access with firewall rules and keep it updated."
+
+
+def create_report(hosts, output_file, target, nuclei_results, network_changes=None):
 
     host_rows = ""
     port_rows = ""
@@ -138,14 +224,35 @@ def create_report(hosts, output_file, target, nuclei_results):
         </tr>
         """
 
+    network_change_rows = ""
+
+    for change in (network_changes or []):
+        network_change_rows += f"""
+        <tr>
+            <td>{safe(change['type'])}</td>
+            <td>{safe(change['host'])}</td>
+            <td>{safe(change['details'])}</td>
+        </tr>
+        """
+
+    if not network_change_rows:
+        network_change_rows = """
+        <tr>
+            <td colspan="3">No network changes detected.</td>
+        </tr>
+        """
+
     finding_number = 1
 
     for host in hosts:
+        host_risk = calculate_host_risk(host, nuclei_results)
         host_rows += f"""
         <tr>
             <td>{safe(host['address'])}</td>
             <td>{safe(host['hostname'] or 'N/A')}</td>
             <td>{len(host['ports'])}</td>
+            <td>{host_risk['score']}/100</td>
+            <td>{safe(host_risk['level'])}</td>
         </tr>
         """
 
@@ -172,9 +279,8 @@ def create_report(hosts, output_file, target, nuclei_results):
                 <td>{safe(host['address'])}:{safe(port['port'])}</td>
                 <td>Exposed service: {safe(port['service'])}</td>
                 <td>Informational</td>
-                <td>Verify that this service is required.
-                Restrict access using firewall rules if necessary.
-                Keep the service updated.</td>
+                <td>Needs Manual Verification</td>
+                <td>{safe(recommend_remediation(port))}</td>
             </tr>
             """
 
@@ -189,6 +295,27 @@ def create_report(hosts, output_file, target, nuclei_results):
         findings = """
         <tr><td colspan="5">No open services were detected.</td></tr>
         """
+
+    total_nuclei_findings = len(nuclei_results)
+    total_network_changes = len(network_changes or [])
+
+    host_risk_scores = [
+        calculate_host_risk(host, nuclei_results)["score"]
+        for host in hosts
+    ]
+
+    overall_risk_score = max(host_risk_scores, default=0)
+
+    if overall_risk_score >= 80:
+        overall_risk_level = "Critical"
+    elif overall_risk_score >= 60:
+        overall_risk_level = "High"
+    elif overall_risk_score >= 35:
+        overall_risk_level = "Medium"
+    elif overall_risk_score > 0:
+        overall_risk_level = "Low"
+    else:
+        overall_risk_level = "No Risk Score"
 
     page = f"""
     <!DOCTYPE html>
@@ -264,6 +391,18 @@ def create_report(hosts, output_file, target, nuclei_results):
                     <b>Open Services</b>
                     <h2>{total_ports}</h2>
                 </div>
+                <div class="stat">
+                    <b>Nuclei Findings</b>
+                    <h2>{total_nuclei_findings}</h2>
+                </div>
+                <div class="stat">
+                    <b>Network Changes</b>
+                    <h2>{total_network_changes}</h2>
+                </div>
+                <div class="stat">
+                    <b>Overall Risk</b>
+                    <h2>{safe(overall_risk_level)} ({overall_risk_score}/100)</h2>
+                </div>
             </div>
         </div>
 
@@ -274,6 +413,8 @@ def create_report(hosts, output_file, target, nuclei_results):
                     <th>IP Address</th>
                     <th>Hostname</th>
                     <th>Open Ports</th>
+                    <th>Risk Score</th>
+                    <th>Risk Level</th>
                 </tr>
                 {host_rows}
             </table>
@@ -300,6 +441,7 @@ def create_report(hosts, output_file, target, nuclei_results):
                     <th>Host/Port</th>
                     <th>Observation</th>
                     <th>Severity</th>
+                    <th>Verification Status</th>
                     <th>Recommendation</th>
                 </tr>
                 {findings}
@@ -311,6 +453,18 @@ def create_report(hosts, output_file, target, nuclei_results):
             </p>
         </div>
 
+        <div class="card">
+            <h2>Network Changes Since Previous Scan</h2>
+            <p>Changes in discovered hosts, ports, and service details.</p>
+            <table>
+                <tr>
+                    <th>Change Type</th>
+                    <th>Host</th>
+                    <th>Details</th>
+                </tr>
+                {network_change_rows}
+            </table>
+        </div>
         <div class="card">
             <h2>Nuclei Misconfiguration and Vulnerability Scan</h2>
             <p>
@@ -343,6 +497,100 @@ def create_report(hosts, output_file, target, nuclei_results):
         file.write(page)
 
 
+def detect_network_changes(hosts):
+    history_file = os.path.join(
+        os.path.dirname(__file__),
+        "scans",
+        "network_history.json"
+    )
+
+    current_snapshot = {}
+
+    for host in hosts:
+        address = host.get("address", "Unknown")
+        current_snapshot[address] = {
+            "hostname": host.get("hostname", ""),
+            "ports": {
+                str(port.get("port", "")) + "/" + str(port.get("protocol", "")): {
+                    "service": port.get("service", "Unknown"),
+                    "product": port.get("product", ""),
+                    "version": port.get("version", "")
+                }
+                for port in host.get("ports", [])
+            }
+        }
+
+    previous_snapshot = {}
+
+    if os.path.exists(history_file):
+        try:
+            with open(history_file, "r", encoding="utf-8") as file:
+                previous_snapshot = json.load(file).get("hosts", {})
+        except (json.JSONDecodeError, OSError):
+            previous_snapshot = {}
+
+    changes = []
+
+    if not previous_snapshot:
+        changes.append({
+            "type": "Baseline",
+            "host": "All",
+            "details": "First scan saved as baseline."
+        })
+    else:
+        for address, current_host in current_snapshot.items():
+            if address not in previous_snapshot:
+                changes.append({
+                    "type": "New Host",
+                    "host": address,
+                    "details": "New host discovered."
+                })
+                continue
+
+            old_ports = previous_snapshot[address].get("ports", {})
+            new_ports = current_host.get("ports", {})
+
+            for port_key, service_info in new_ports.items():
+                if port_key not in old_ports:
+                    changes.append({
+                        "type": "New Port",
+                        "host": address,
+                        "details": port_key + " - " + service_info.get("service", "Unknown")
+                    })
+                elif service_info != old_ports[port_key]:
+                    changes.append({
+                        "type": "Service Changed",
+                        "host": address,
+                        "details": port_key + " service details changed."
+                    })
+
+            for port_key, service_info in old_ports.items():
+                if port_key not in new_ports:
+                    changes.append({
+                        "type": "Closed Port",
+                        "host": address,
+                        "details": port_key + " - " + service_info.get("service", "Unknown")
+                    })
+
+        for address in previous_snapshot:
+            if address not in current_snapshot:
+                changes.append({
+                    "type": "Host Missing",
+                    "host": address,
+                    "details": "Previously discovered host not found in current scan."
+                })
+
+    os.makedirs(os.path.dirname(history_file), exist_ok=True)
+
+    with open(history_file, "w", encoding="utf-8") as file:
+        json.dump({
+            "scan_time": datetime.now().isoformat(),
+            "hosts": current_snapshot
+        }, file, indent=4)
+
+    return changes
+
+
 def main():
     if len(sys.argv) != 5:
         print("Usage: python3 report.py scan.xml report.html target nuclei.jsonl")
@@ -359,13 +607,15 @@ def main():
 
     try:
         hosts = parse_scan(xml_file)
+        network_changes = detect_network_changes(hosts)
         nuclei_results = parse_nuclei(nuclei_file)
 
         create_report(
             hosts,
             output_file,
             target,
-            nuclei_results
+            nuclei_results,
+            network_changes
         )
 
         print("[+] HTML report generated:", output_file)
