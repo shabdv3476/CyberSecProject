@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CyberSec | Network Assessment</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    min-height: 100vh;
+    background: #080d18;
+    color: #e8eefc;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+}
+.card {
+    width: 100%;
+    max-width: 560px;
+    background: #111a2b;
+    border: 1px solid #26334a;
+    border-radius: 20px;
+    padding: 32px;
+    box-shadow: 0 20px 60px #0005;
+}
+.tag {
+    color: #70e1c1;
+    font-size: 12px;
+    letter-spacing: 2px;
+    font-weight: 700;
+}
+h1 { font-size: 30px; margin: 14px 0 10px; }
+p { color: #9eacc5; line-height: 1.6; }
+.status {
+    margin: 24px 0;
+    padding: 14px;
+    border-radius: 12px;
+    background: #1b2639;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #f5b942;
+}
+label { display: block; margin: 20px 0 8px; color: #b9c6dc; }
+input {
+    width: 100%;
+    padding: 14px;
+    border-radius: 10px;
+    border: 1px solid #33415a;
+    background: #0b1220;
+    color: white;
+    font-size: 16px;
+}
+button {
+    width: 100%;
+    margin-top: 16px;
+    padding: 15px;
+    border: 0;
+    border-radius: 10px;
+    background: #70e1c1;
+    color: #07120f;
+    font-size: 16px;
+    font-weight: 700;
+    cursor: pointer;
+}
+button:disabled { opacity: 0.6; cursor: wait; }
+.small { font-size: 12px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<main class="card">
+    <div class="tag">CIPHERS • SECURITY TOOLKIT</div>
+    <h1>Network Assessment</h1>
+    <p>Authorized network reconnaissance and vulnerability assessment.</p>
+
+    <div class="status">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Scanner status: not checked</span>
+    </div>
+
+    <label for="target">Target IP address</label>
+    <input id="target" type="text" placeholder="e.g. 192.168.1.10">
+
+    <button id="scanButton">Check Scanner & Start Scan</button>
+
+    <p class="small">
+        Scan only systems you own or have explicit permission to assess.
+    </p>
+</main>
+
+<script>
+const BACKEND_URL = "https://" + "finalize-polyester-confider.ngrok-free.dev";
+const button = document.getElementById("scanButton");
+const statusText = document.getElementById("statusText");
+const statusDot = document.getElementById("statusDot");
+
+button.addEventListener("click", async () => {
+    button.disabled = true;
+    statusText.textContent = "Checking scanner connection...";
+    statusDot.style.background = "#f5b942";
+
+    try {
+        const response = await fetch(BACKEND_URL + "/health", {
+            method: "GET",
+            headers: { "Accept": "application/json", "ngrok-skip-browser-warning": "true" }
+        });
+
+        if (!response.ok) throw new Error("Backend unavailable");
+
+        statusText.textContent = "Scanner is online";
+        statusDot.style.background = "#70e1c1";
+        alert("Backend connected. Scan controls will be enabled after setup.");
+    } catch (error) {
+        statusText.textContent = "Scanner is offline";
+        statusDot.style.background = "#ff6b7a";
+        alert("Shabd's MacBook Air is offline :)");
+    } finally {
+        button.disabled = false;
+    }
+});
+</script>
+</body>
+</html>
