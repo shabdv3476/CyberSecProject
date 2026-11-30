@@ -6,6 +6,7 @@
 <title>CyberSec | Network Assessment</title>
 <style>
 * { box-sizing: border-box; }
+
 body {
     margin: 0;
     min-height: 100vh;
@@ -16,6 +17,7 @@ body {
     place-items: center;
     padding: 24px;
 }
+
 .card {
     width: 100%;
     max-width: 560px;
@@ -25,14 +27,17 @@ body {
     padding: 32px;
     box-shadow: 0 20px 60px #0005;
 }
+
 .tag {
     color: #70e1c1;
     font-size: 12px;
     letter-spacing: 2px;
     font-weight: 700;
 }
+
 h1 { font-size: 30px; margin: 14px 0 10px; }
 p { color: #9eacc5; line-height: 1.6; }
+
 .status {
     margin: 24px 0;
     padding: 14px;
@@ -42,13 +47,21 @@ p { color: #9eacc5; line-height: 1.6; }
     align-items: center;
     gap: 10px;
 }
+
 .dot {
     width: 10px;
     height: 10px;
     border-radius: 50%;
     background: #f5b942;
+    flex-shrink: 0;
 }
-label { display: block; margin: 20px 0 8px; color: #b9c6dc; }
+
+label {
+    display: block;
+    margin: 20px 0 8px;
+    color: #b9c6dc;
+}
+
 input {
     width: 100%;
     padding: 14px;
@@ -58,6 +71,22 @@ input {
     color: white;
     font-size: 16px;
 }
+
+.checkbox-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 18px;
+    color: #b9c6dc;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.checkbox-row input {
+    width: auto;
+    margin-top: 3px;
+}
+
 button {
     width: 100%;
     margin-top: 16px;
@@ -70,10 +99,18 @@ button {
     font-weight: 700;
     cursor: pointer;
 }
+
 button:disabled { opacity: 0.6; cursor: wait; }
+
+#reportButton {
+    background: #263a55;
+    color: #e8eefc;
+}
+
 .small { font-size: 12px; margin-top: 20px; }
 </style>
 </head>
+
 <body>
 <main class="card">
     <div class="tag">CIPHERS • SECURITY TOOLKIT</div>
@@ -86,43 +123,226 @@ button:disabled { opacity: 0.6; cursor: wait; }
     </div>
 
     <label for="target">Target IP address</label>
-    <input id="target" type="text" placeholder="e.g. 192.168.1.10">
+    <input id="target" type="text" placeholder="e.g. 192.168.1.10" autocomplete="off">
+
+    <label for="token">Private scan token</label>
+    <input id="token" type="password" placeholder="Enter your private token" autocomplete="off">
+
+    <label class="checkbox-row">
+        <input id="authorized" type="checkbox">
+        <span>I own this system or have explicit permission to scan it.</span>
+    </label>
 
     <button id="scanButton">Check Scanner & Start Scan</button>
+    <button id="reportButton" hidden>View HTML Report</button>
 
     <p class="small">
         Scan only systems you own or have explicit permission to assess.
+        Only localhost and private IPv4 targets are accepted.
     </p>
 </main>
 
 <script>
 const BACKEND_URL = "https://" + "finalize-polyester-confider.ngrok-free.dev";
+
 const button = document.getElementById("scanButton");
+const reportButton = document.getElementById("reportButton");
 const statusText = document.getElementById("statusText");
 const statusDot = document.getElementById("statusDot");
+const targetInput = document.getElementById("target");
+const tokenInput = document.getElementById("token");
+const authorizationInput = document.getElementById("authorized");
 
-button.addEventListener("click", async () => {
-    button.disabled = true;
-    statusText.textContent = "Checking scanner connection...";
-    statusDot.style.background = "#f5b942";
+let currentScanId = null;
+let polling = false;
+
+function setStatus(message, color) {
+    statusText.textContent = message;
+    statusDot.style.background = color;
+}
+
+async function requestJson(url, options = {}) {
+    const response = await fetch(url, options);
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+        throw new Error(data.error || "Request failed: HTTP " + response.status);
+    }
+
+    return data;
+}
+
+async function checkHealth() {
+    const response = await fetch(BACKEND_URL + "/health", {
+        method: "GET",
+        headers: {
+            "Accept": "application/json",
+            "ngrok-skip-browser-warning": "true"
+        }
+    });
+
+    if (!response.ok) {
+        throw new Error("Backend unavailable");
+    }
+}
+
+async function pollScan(token, scanId) {
+    if (polling) return;
+    polling = true;
 
     try {
-        const response = await fetch(BACKEND_URL + "/health", {
-            method: "GET",
-            headers: { "Accept": "application/json", "ngrok-skip-browser-warning": "true" }
+        while (true) {
+            await new Promise(resolve => setTimeout(resolve, 2500));
+
+            const status = await requestJson(BACKEND_URL + "/scan/status", {
+                method: "GET",
+                headers: {
+                    "Authorization": "Bearer " + token,
+                    "Accept": "application/json",
+                    "ngrok-skip-browser-warning": "true"
+                }
+            });
+
+            if (status.scan_id && status.scan_id !== scanId) {
+                throw new Error("Scan ID changed. Please check the backend.");
+            }
+
+            if (status.status === "running") {
+                setStatus("Scan running... please keep your Mac online", "#f5b942");
+                continue;
+            }
+
+            if (status.status === "completed") {
+                setStatus("Scan completed successfully", "#70e1c1");
+                reportButton.hidden = false;
+                break;
+            }
+
+            if (status.status === "failed") {
+                setStatus("Scan failed. Check the backend scan log.", "#ff6b7a");
+                break;
+            }
+
+            setStatus("Scan status: " + status.status, "#f5b942");
+            break;
+        }
+    } catch (error) {
+        setStatus(error.message, "#ff6b7a");
+    } finally {
+        polling = false;
+        button.disabled = false;
+        button.textContent = "Check Scanner & Start Scan";
+    }
+}
+
+button.addEventListener("click", async () => {
+    const target = targetInput.value.trim();
+    const token = tokenInput.value.trim();
+
+    if (!target) {
+        alert("Please enter a target IP address.");
+        return;
+    }
+
+    if (!token) {
+        alert("Please enter your private scan token.");
+        return;
+    }
+
+    if (!authorizationInput.checked) {
+        alert("Please confirm that you are authorized to scan this target.");
+        return;
+    }
+
+    button.disabled = true;
+    reportButton.hidden = true;
+    button.textContent = "Starting scan...";
+    setStatus("Checking scanner connection...", "#f5b942");
+
+    try {
+        await checkHealth();
+        setStatus("Scanner online. Requesting scan...", "#70e1c1");
+
+        const result = await requestJson(BACKEND_URL + "/scan", {
+            method: "POST",
+            headers: {
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "ngrok-skip-browser-warning": "true"
+            },
+            body: JSON.stringify({
+                target: target,
+                authorized: true
+            })
         });
 
-        if (!response.ok) throw new Error("Backend unavailable");
+        currentScanId = result.scan_id;
+        setStatus("Scan accepted. Preparing assessment...", "#f5b942");
+        button.textContent = "Scan in progress...";
 
-        statusText.textContent = "Scanner is online";
-        statusDot.style.background = "#70e1c1";
-        alert("Backend connected. Scan controls will be enabled after setup.");
+        await pollScan(token, currentScanId);
+
     } catch (error) {
-        statusText.textContent = "Scanner is offline";
-        statusDot.style.background = "#ff6b7a";
-        alert("Shabd's MacBook Air is offline :)");
-    } finally {
+        setStatus(error.message, "#ff6b7a");
+
+        if (error.message.toLowerCase().includes("failed to fetch")) {
+            alert("Shabd's MacBook Air is offline :)");
+        } else {
+            alert(error.message);
+        }
+
         button.disabled = false;
+        button.textContent = "Check Scanner & Start Scan";
+    }
+});
+
+reportButton.addEventListener("click", async () => {
+    if (!currentScanId) {
+        alert("No completed scan report is available.");
+        return;
+    }
+
+    const token = tokenInput.value.trim();
+
+    if (!token) {
+        alert("Please enter your private scan token again.");
+        return;
+    }
+
+    const reportWindow = window.open("about:blank", "_blank");
+
+    if (!reportWindow) {
+        alert("Please allow pop-ups for this site to view the report.");
+        return;
+    }
+
+    reportWindow.document.write("<p style='font-family:sans-serif'>Loading scan report...</p>");
+
+    try {
+        const response = await fetch(
+            BACKEND_URL + "/scan/report?scan_id=" + encodeURIComponent(currentScanId),
+            {
+                method: "GET",
+                headers: {
+                    "Authorization": "Bearer " + token,
+                    "ngrok-skip-browser-warning": "true"
+                }
+            }
+        );
+
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new Error(data.error || "Could not retrieve report");
+        }
+
+        const html = await response.blob();
+        const reportUrl = URL.createObjectURL(html);
+        reportWindow.location.href = reportUrl;
+
+    } catch (error) {
+        reportWindow.close();
+        alert(error.message);
     }
 });
 </script>
